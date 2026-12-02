@@ -1,0 +1,27 @@
+{
+  "v": 1,
+  "files": {
+    "netdisk/单车高手.exe": {
+      "name": "单车高手.exe",
+      "size": 2376824,
+      "kind": "other",
+      "uploadedAt": "2026-12-02T05:14:32.922Z",
+      "note": ""
+    },
+    "netdisk/黄金矿工双人版.EXE": {
+      "name": "黄金矿工双人版.EXE",
+      "size": 2559076,
+      "kind": "other",
+      "uploadedAt": "2026-12-02T05:14:37.059Z",
+      "note": ""
+    },
+    "netdisk/火柴人.exe": {
+      "name": "火柴人.exe",
+      "size": 1649152,
+      "kind": "other",
+      "uploadedAt": "2026-12-02T05:14:42.462Z",
+      "note": ""
+    }
+  },
+  "folders": {}
+}
