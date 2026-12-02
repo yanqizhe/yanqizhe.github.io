@@ -18,6 +18,11 @@
   var EMBED_END = '/* === EMBEDDED_POSTS_END === */';
   var KDF_ITERATIONS = 210000;
   var UPLOAD_DIR = 'assets/uploads';
+  /* 网盘：以仓库 netdisk/ 目录为存储后端，index.json 记录显示名/时间/备注 */
+  var DISK_ROOT = 'netdisk';
+  var DISK_INDEX_PATH = 'netdisk/index.json';
+  var DISK_MAX_BYTES = 50 * 1024 * 1024;
+  var DISK_QUOTA_BYTES = 1024 * 1024 * 1024;
   var DEFAULT_CFG = {
     owner: 'yanqizhe',
     repo: 'yanqizhe.github.io',
@@ -39,7 +44,17 @@
     autoSlug: true,
     dirty: false,
     connected: false,
-    toastTimer: null
+    toastTimer: null,
+    disk: {
+      cwd: DISK_ROOT,
+      index: { v: 1, files: {}, folders: {} },
+      items: [],
+      kind: 'all',
+      sort: 'name',
+      query: '',
+      modal: null,
+      loading: false
+    }
   };
 
   /* ---------------- 工具 ---------------- */
@@ -440,6 +455,15 @@
       ]
     },
     {
+      title: '文件存储',
+      items: [
+        { fixed: true, name: '在线网盘', desc: '后台「我的网盘」标签页可上传 / 下载 / 在线预览 / 重命名 / 移动 / 删除文件，也能一次拖入多个文件。文件本体存在仓库 netdisk/ 目录，单文件上限 50 MB。' },
+        { fixed: true, name: '文件夹与路径管理', desc: '用仓库路径模拟文件夹，支持新建、进入、重命名、移动、递归删除；空目录用 .gitkeep 占位。' },
+        { fixed: true, name: '文件分享直链', desc: '每个文件可一键复制 raw 直链、jsDelivr CDN 加速链接或 GitHub 预览页，贴进文章或发给别人即可下载。' },
+        { fixed: true, name: '容量统计与筛选', desc: '侧栏显示已用容量与文件数；按图片 / 视频 / 文档 / 压缩包筛选，按名称 / 时间 / 大小排序，还能搜索当前目录。' }
+      ]
+    },
+    {
       title: '自动化',
       items: [
         { fixed: true, name: 'RSS / sitemap 自动重建', desc: '仓库里的 GitHub Actions 在提交文章后自动跑脚本，重新生成 feed.xml 与 sitemap.xml。' },
@@ -529,6 +553,563 @@
     a.remove();
     setTimeout(function () { URL.revokeObjectURL(url); }, 2000);
     toast('已导出 ' + (state.posts || []).length + ' 篇文章与站点设置', 'ok');
+  }
+
+  /* ============================================================
+     在线网盘：把仓库的 netdisk/ 目录当作文件存储
+     - 文件本体走 Contents API；index.json 记录显示名、时间、大小、备注
+     - 目录用路径模拟，空目录放 .gitkeep 占位
+     ============================================================ */
+  function safeDiskName(name) {
+    var n = String(name == null ? 'file' : name).replace(/\\/g, '/').split('/').pop();
+    n = n.replace(/[\u0000-\u001f\u007f]/g, '').replace(/[?*:"<>|]/g, '_').trim();
+    n = n.replace(/^\.+/, '');
+    return (n || 'file').slice(-120);
+  }
+  function diskJoin(dir, name) {
+    return String(dir || DISK_ROOT).replace(/\/+$/, '') + '/' + name;
+  }
+  function diskParent(path) {
+    var i = String(path || '').lastIndexOf('/');
+    return i <= 0 ? DISK_ROOT : String(path).slice(0, i);
+  }
+  function diskBase(path) {
+    return String(path || '').split('/').pop() || '';
+  }
+  function diskKind(name) {
+    var m = String(name || '').match(/\.([a-z0-9]+)$/i);
+    var ext = m ? m[1].toLowerCase() : '';
+    if (/^(png|jpe?g|gif|webp|bmp|svg|avif|ico|heic)$/.test(ext)) return 'image';
+    if (/^(mp4|webm|mov|m4v|ogv|mkv|avi)$/.test(ext)) return 'video';
+    if (/^(zip|rar|7z|tar|gz|tgz|bz2|xz)$/.test(ext)) return 'archive';
+    if (/^(pdf|txt|md|doc|docx|xls|xlsx|ppt|pptx|csv|json|log|rtf|epub|mobi)$/.test(ext)) return 'doc';
+    if (/^(js|ts|css|html?|py|java|cpp?|h|go|rs|sh|ya?ml|xml|sql|vue|jsx|tsx)$/.test(ext)) return 'code';
+    return 'other';
+  }
+  var DISK_KIND_LABEL = { image: '图片', video: '视频', doc: '文档', archive: '压缩包', code: '代码', other: '其他' };
+  var DISK_KIND_MARK = { image: 'IMG', video: 'VIDEO', doc: 'DOC', archive: 'ZIP', code: 'CODE', other: 'FILE' };
+  function formatSize(n) {
+    n = Number(n) || 0;
+    if (n < 1024) return n + ' B';
+    if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+    if (n < 1024 * 1024 * 1024) return (n / 1024 / 1024).toFixed(1) + ' MB';
+    return (n / 1024 / 1024 / 1024).toFixed(2) + ' GB';
+  }
+  function formatDay(iso) {
+    if (!iso) return '—';
+    var d = new Date(iso);
+    if (isNaN(d.getTime())) return '—';
+    return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+  }
+  function encodeRepoPath(path) {
+    return String(path).split('/').map(encodeURIComponent).join('/');
+  }
+  function rawUrl(path) {
+    return 'https://raw.githubusercontent.com/' + encodeURIComponent(state.cfg.owner) + '/' +
+      encodeURIComponent(state.cfg.repo) + '/' + encodeURIComponent(state.cfg.branch) + '/' + encodeRepoPath(path);
+  }
+  function cdnUrl(path) {
+    return 'https://cdn.jsdelivr.net/gh/' + encodeURIComponent(state.cfg.owner) + '/' +
+      encodeURIComponent(state.cfg.repo) + '@' + encodeURIComponent(state.cfg.branch) + '/' + encodeRepoPath(path);
+  }
+  function pageUrl(path) {
+    return 'https://github.com/' + encodeURIComponent(state.cfg.owner) + '/' +
+      encodeURIComponent(state.cfg.repo) + '/blob/' + encodeURIComponent(state.cfg.branch) + '/' + encodeRepoPath(path);
+  }
+
+  function listDiskDir(path) {
+    return gh(contentsUrl(path) + '?ref=' + encodeURIComponent(state.cfg.branch))
+      .then(function (data) {
+        if (!Array.isArray(data)) return [];
+        return data.map(function (x) {
+          return { name: x.name, path: x.path, type: x.type, size: x.size || 0, sha: x.sha };
+        });
+      })
+      .catch(function (err) {
+        if (err.status === 404) return [];
+        throw err;
+      });
+  }
+  function deleteRemoteFile(path, sha) {
+    return gh(contentsUrl(path), {
+      method: 'DELETE',
+      body: JSON.stringify({ message: 'admin: delete ' + path, sha: sha, branch: state.cfg.branch })
+    });
+  }
+  function deleteDiskFolder(path) {
+    return listDiskDir(path).then(function (items) {
+      return items.reduce(function (chain, x) {
+        return chain.then(function () {
+          return x.type === 'dir' ? deleteDiskFolder(x.path) : deleteRemoteFile(x.path, x.sha);
+        });
+      }, Promise.resolve());
+    });
+  }
+  function readDiskIndex() {
+    return readJson(DISK_INDEX_PATH, 'index.json').then(function (res) {
+      var d = res.data && typeof res.data === 'object' ? res.data : {};
+      state.shaMap[DISK_INDEX_PATH] = res.sha;
+      return { v: 1, files: d.files || {}, folders: d.folders || {} };
+    }).catch(function (err) {
+      if (err.status === 404) {
+        state.shaMap[DISK_INDEX_PATH] = null;
+        return { v: 1, files: {}, folders: {} };
+      }
+      throw err;
+    });
+  }
+  function saveDiskIndex(idx) {
+    return putFile(DISK_INDEX_PATH, utf8ToBase64(JSON.stringify(idx, null, 2) + '\n'),
+      'admin: update netdisk index');
+  }
+  function pruneDiskIndex(idx) {
+    Object.keys(idx.files).forEach(function (p) { if (p.indexOf(DISK_ROOT + '/') !== 0) delete idx.files[p]; });
+    Object.keys(idx.folders).forEach(function (p) { if (p.indexOf(DISK_ROOT + '/') !== 0) delete idx.folders[p]; });
+    return idx;
+  }
+
+  var diskUsageCache = { at: 0, count: 0, bytes: 0 };
+  function walkDisk(path) {
+    return listDiskDir(path).then(function (items) {
+      return items.reduce(function (chain, x) {
+        return chain.then(function (acc) {
+          if (x.path === DISK_INDEX_PATH) return acc;
+          if (x.type === 'dir') {
+            return walkDisk(x.path).then(function (sub) {
+              return { count: acc.count + sub.count, bytes: acc.bytes + sub.bytes };
+            });
+          }
+          return { count: acc.count + 1, bytes: acc.bytes + (x.size || 0) };
+        });
+      }, Promise.resolve({ count: 0, bytes: 0 }));
+    }).catch(function () { return { count: 0, bytes: 0 }; });
+  }
+  function paintDiskUsage() {
+    var u = diskUsageCache;
+    var el = $('#diskUsage');
+    if (!el) return;
+    el.innerHTML = '<strong>' + formatSize(u.bytes) + '</strong><br>' + u.count + ' 个文件 · 参考上限 1 GB';
+    var bar = $('#diskBarFill');
+    if (bar) bar.style.width = Math.min(100, u.bytes / DISK_QUOTA_BYTES * 100).toFixed(1) + '%';
+  }
+  function updateDiskUsage() {
+    if (diskUsageCache.at && Date.now() - diskUsageCache.at < 300000) { paintDiskUsage(); return; }
+    walkDisk(DISK_ROOT).then(function (r) {
+      diskUsageCache = { at: Date.now(), count: r.count, bytes: r.bytes };
+      paintDiskUsage();
+    });
+  }
+
+  function switchView(view) {
+    $$('.admin-view-tab').forEach(function (b) {
+      var on = b.getAttribute('data-view') === view;
+      b.classList.toggle('active', on);
+      b.setAttribute('aria-selected', on ? 'true' : 'false');
+    });
+    var posts = $('#viewPosts'), disk = $('#viewDisk');
+    if (posts) posts.hidden = view !== 'posts';
+    if (disk) disk.hidden = view !== 'disk';
+    if (view === 'disk') loadDisk();
+  }
+
+  function diskStatus(text) {
+    var el = $('#diskUploadStatus');
+    if (!text) { if (el) el.remove(); return; }
+    if (!el) {
+      el = document.createElement('div');
+      el.id = 'diskUploadStatus';
+      el.className = 'disk-upload-progress';
+      $('#diskList').parentNode.insertBefore(el, $('#diskList'));
+    }
+    el.textContent = text;
+  }
+
+  function loadDisk() {
+    var d = state.disk;
+    if (!state.token || !state.connected) {
+      $('#diskList').innerHTML = '<div class="empty-state">连接 GitHub 后即可管理文件。</div>';
+      $('#diskUsage').textContent = '连接后统计';
+      return Promise.resolve();
+    }
+    if (d.loading) return Promise.resolve();
+    d.loading = true;
+    $('#diskList').innerHTML = '<div class="empty-state">正在读取文件列表…</div>';
+    return Promise.all([listDiskDir(d.cwd), readDiskIndex()]).then(function (res) {
+      var remote = res[0], idx = pruneDiskIndex(res[1]);
+      d.index = idx;
+      var items = [];
+      remote.forEach(function (x) {
+        if (x.name === '.gitkeep' || x.path === DISK_INDEX_PATH) return;
+        if (x.type === 'dir') {
+          items.push({
+            path: x.path, type: 'dir', name: x.name, sha: x.sha,
+            meta: (idx.folders[x.path] && idx.folders[x.path].createdAt) || ''
+          });
+        } else {
+          var info = idx.files[x.path] || {};
+          var display = info.name || x.name;
+          items.push({
+            path: x.path, type: 'file', name: display, realName: x.name, sha: x.sha,
+            size: x.size || info.size || 0, kind: diskKind(display),
+            uploadedAt: info.uploadedAt || '', note: info.note || ''
+          });
+        }
+      });
+      d.items = items;
+      d.loading = false;
+      renderDiskCrumb();
+      renderDisk();
+      updateDiskUsage();
+    }).catch(function (err) {
+      d.loading = false;
+      $('#diskList').innerHTML = '<div class="disk-empty-hint">读取失败：' + esc(err.message) +
+        '<br>点右上角「刷新」重试。</div>';
+    });
+  }
+
+  function renderDisk() {
+    var d = state.disk;
+    var box = $('#diskList');
+    if (!box) return;
+    var q = String(d.query || '').trim().toLowerCase();
+    var list = d.items.filter(function (it) {
+      if (d.kind !== 'all' && (it.type !== 'file' || it.kind !== d.kind)) return false;
+      if (q && it.name.toLowerCase().indexOf(q) < 0) return false;
+      return true;
+    });
+    list.sort(function (a, b) {
+      if (a.type !== b.type) return a.type === 'dir' ? -1 : 1;
+      if (d.sort === 'size') return (b.size || 0) - (a.size || 0);
+      if (d.sort === 'time') return String(b.uploadedAt || b.meta || '').localeCompare(String(a.uploadedAt || a.meta || ''));
+      return String(a.name).localeCompare(String(b.name), 'zh-CN');
+    });
+    if (!list.length) {
+      box.innerHTML = '<div class="disk-empty-hint">' + (d.items.length
+        ? '没有符合条件的文件。'
+        : '这个文件夹是空的。<br>点右上角「上传文件」，或直接把文件拖到这里。') + '</div>';
+      return;
+    }
+    box.innerHTML = list.map(function (it) {
+      var i = d.items.indexOf(it);
+      var thumb;
+      if (it.type === 'dir') {
+        thumb = '<div class="disk-thumb folder"><span class="kind-mark">▣</span></div>';
+      } else if (it.kind === 'image') {
+        thumb = '<div class="disk-thumb"><img src="' + esc(rawUrl(it.path)) + '" alt="" loading="lazy"></div>';
+      } else {
+        thumb = '<div class="disk-thumb"><span class="kind-mark">' +
+          (DISK_KIND_MARK[it.kind] || 'FILE') + '</span></div>';
+      }
+      var meta = it.type === 'dir'
+        ? '文件夹'
+        : formatSize(it.size) + ' · ' + formatDay(it.uploadedAt) +
+          (it.note ? ' · ' + it.note : '');
+      var quick = it.type === 'dir' ? '' :
+        '<div class="disk-quick">' +
+          '<button type="button" data-quick="download" title="下载">↓</button>' +
+          '<button type="button" data-quick="link" title="复制链接">↗</button>' +
+        '</div>';
+      return '<div class="disk-item" data-index="' + i + '" tabindex="0" role="button">' +
+        thumb + quick +
+        '<div class="disk-name">' + esc(it.name) + '</div>' +
+        '<div class="disk-meta">' + esc(meta) + '</div>' +
+        '</div>';
+    }).join('');
+    /* 缩略图加载失败时回退成 IMG 标记，不留破图 */
+    $$('#diskList .disk-thumb img').forEach(function (img) {
+      img.addEventListener('error', function () {
+        if (this.parentNode) this.parentNode.innerHTML = '<span class="kind-mark">IMG</span>';
+      });
+    });
+  }
+
+  function renderDiskCrumb() {
+    var parts = String(state.disk.cwd).split('/').filter(Boolean);
+    var html = '<a href="#" data-path="' + DISK_ROOT + '">全部文件</a>';
+    var acc = DISK_ROOT;
+    for (var i = 1; i < parts.length; i++) {
+      acc += '/' + parts[i];
+      html += '<span class="sep">/</span><a href="#" data-path="' + esc(acc) + '">' + esc(parts[i]) + '</a>';
+    }
+    $('#diskCrumb').innerHTML = html;
+  }
+
+  function diskUploadFiles(files) {
+    if (!state.token || !state.connected) { toast('请先连接 GitHub', 'bad'); return Promise.resolve(); }
+    var list = Array.prototype.slice.call(files || []);
+    if (!list.length) return Promise.resolve();
+    var oversize = list.filter(function (f) { return f.size > DISK_MAX_BYTES; });
+    if (oversize.length) toast(oversize.length + ' 个文件超过 50 MB，已跳过', 'bad');
+    list = list.filter(function (f) { return f.size <= DISK_MAX_BYTES; });
+    if (!list.length) return Promise.resolve();
+    var d = state.disk;
+    var idx = d.index;
+    var used = {};
+    d.items.forEach(function (it) {
+      if (it.type === 'file') used[it.realName || diskBase(it.path)] = 1;
+    });
+    var i = 0;
+    function uniqueName(base) {
+      var dot = base.lastIndexOf('.');
+      var stem = dot > 0 ? base.slice(0, dot) : base;
+      var ext = dot > 0 ? base.slice(dot) : '';
+      var name = base, n = 1;
+      while (used[name]) { name = stem + '-' + (++n) + ext; }
+      used[name] = 1;
+      return name;
+    }
+    function next() {
+      if (i >= list.length) {
+        diskStatus('正在更新索引…');
+        return saveDiskIndex(idx).then(function () {
+          diskStatus('');
+          diskUsageCache.at = 0;
+          toast('已上传 ' + list.length + ' 个文件', 'ok');
+          return loadDisk().then(function () { updateDiskUsage(); });
+        });
+      }
+      var f = list[i++];
+      var name = uniqueName(safeDiskName(f.name));
+      var path = diskJoin(d.cwd, name);
+      diskStatus('上传中 ' + i + '/' + list.length + '：' + f.name + '（' + formatSize(f.size) + '）');
+      return fileToBase64(f).then(function (b64) {
+        return putFile(path, b64, 'admin: netdisk upload ' + path);
+      }).then(function () {
+        idx.files[path] = {
+          name: name, size: f.size, kind: diskKind(name),
+          uploadedAt: new Date().toISOString(), note: ''
+        };
+        return next();
+      });
+    }
+    return next().catch(function (err) {
+      diskStatus('');
+      toast('上传失败：' + err.message, 'bad');
+      return loadDisk();
+    });
+  }
+
+  function diskNewFolder() {
+    if (!state.token || !state.connected) { toast('请先连接 GitHub', 'bad'); return; }
+    var raw = window.prompt('新文件夹名称');
+    if (!raw) return;
+    var name = safeDiskName(raw);
+    var path = diskJoin(state.disk.cwd, name);
+    if (state.disk.items.some(function (it) { return it.name === name; })) {
+      toast('这里已经有同名文件或文件夹', 'bad');
+      return;
+    }
+    setBusy($('#diskNewFolderBtn'), true, '创建中…');
+    putFile(path + '/.gitkeep', utf8ToBase64(new Date().toISOString()),
+      'admin: netdisk folder ' + path)
+      .then(function () {
+        state.disk.index.folders[path] = { createdAt: new Date().toISOString() };
+        return saveDiskIndex(state.disk.index);
+      })
+      .then(function () { toast('文件夹已创建', 'ok'); return loadDisk(); })
+      .catch(function (err) { toast('创建失败：' + err.message, 'bad'); })
+      .then(function () { setBusy($('#diskNewFolderBtn'), false); });
+  }
+
+  function diskDelete(item) {
+    var label = item.name;
+    if (!window.confirm('确定删除「' + label + '」吗？此操作不可恢复。')) return;
+    var idx = state.disk.index;
+    var task = item.type === 'dir' ? deleteDiskFolder(item.path) : deleteRemoteFile(item.path, item.sha);
+    diskStatus('正在删除…');
+    task.then(function () {
+      if (item.type === 'dir') {
+        Object.keys(idx.files).forEach(function (p) {
+          if (p === item.path || p.indexOf(item.path + '/') === 0) delete idx.files[p];
+        });
+        Object.keys(idx.folders).forEach(function (p) {
+          if (p === item.path || p.indexOf(item.path + '/') === 0) delete idx.folders[p];
+        });
+      } else {
+        delete idx.files[item.path];
+      }
+      return saveDiskIndex(idx);
+    }).then(function () {
+      diskStatus('');
+      diskUsageCache.at = 0;
+      toast('已删除：' + label, 'ok');
+      return loadDisk().then(function () { updateDiskUsage(); });
+    }).catch(function (err) {
+      diskStatus('');
+      toast('删除失败：' + err.message, 'bad');
+    });
+  }
+
+  function copyText(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      return navigator.clipboard.writeText(text);
+    }
+    return new Promise(function (resolve, reject) {
+      var ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      try {
+        var ok = document.execCommand('copy');
+        document.body.removeChild(ta);
+        ok ? resolve() : reject(new Error('复制失败'));
+      } catch (e) {
+        document.body.removeChild(ta);
+        reject(e);
+      }
+    });
+  }
+  function diskCopyLink(item, type) {
+    var url = type === 'cdn' ? cdnUrl(item.path) : (type === 'page' ? pageUrl(item.path) : rawUrl(item.path));
+    copyText(url).then(function () {
+      toast('已复制' + (type === 'cdn' ? ' CDN' : type === 'page' ? ' 预览页' : '直链'), 'ok');
+    }).catch(function () { toast('复制失败，请手动选中链接', 'bad'); });
+  }
+  function diskDownload(item) {
+    toast('正在准备下载…');
+    fetch(rawUrl(item.path)).then(function (r) {
+      if (!r.ok) throw new Error('下载失败（' + r.status + '）');
+      return r.blob();
+    }).then(function (blob) {
+      var url = URL.createObjectURL(blob);
+      var a = document.createElement('a');
+      a.href = url;
+      a.download = item.name;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(function () { URL.revokeObjectURL(url); }, 5000);
+    }).catch(function (err) { toast('下载失败：' + err.message, 'bad'); });
+  }
+
+  function openDiskModal(item) {
+    var d = state.disk;
+    d.modal = item;
+    $('#diskModalTitle').textContent = item.name;
+    var body = $('#diskModalBody');
+    var info = '<div class="disk-detail-actions">' +
+      '<button class="btn btn-primary" type="button" data-modal-act="download">下载</button>' +
+      '<button class="btn btn-ghost" type="button" data-modal-act="copy-raw">复制直链</button>' +
+      '<button class="btn btn-ghost" type="button" data-modal-act="rename">重命名</button>' +
+      '<button class="btn btn-ghost" type="button" data-modal-act="move">移动到</button>' +
+      '<button class="btn btn-danger-ghost" type="button" data-modal-act="delete">删除</button>' +
+      '</div>' +
+      '<p class="muted tiny">' + esc(DISK_KIND_LABEL[item.kind] || '文件') + ' · ' +
+      formatSize(item.size) + ' · 上传于 ' + formatDay(item.uploadedAt) +
+      (item.note ? ' · ' + esc(item.note) : '') + '</p>';
+    var preview = '';
+    if (item.kind === 'image') {
+      preview = '<img src="' + esc(rawUrl(item.path)) + '" alt="' + esc(item.name) + '">';
+    } else if (item.kind === 'video') {
+      preview = '<video controls preload="metadata" src="' + esc(rawUrl(item.path)) + '"></video>';
+    } else if (item.kind === 'doc' || item.kind === 'code') {
+      preview = '<div class="disk-empty-hint">正在读取文本…</div>';
+    } else {
+      preview = '<div class="disk-empty-hint">这类文件请在 GitHub 预览页打开或下载。</div>';
+    }
+    var links = '<div class="disk-links">' +
+      '<label>直链（raw）<input class="input" readonly value="' + esc(rawUrl(item.path)) + '" data-link="raw"></label>' +
+      '<label>CDN 加速（jsDelivr）<input class="input" readonly value="' + esc(cdnUrl(item.path)) + '" data-link="cdn"></label>' +
+      '<label>GitHub 预览页<input class="input" readonly value="' + esc(pageUrl(item.path)) + '" data-link="page"></label>' +
+      '</div>';
+    body.innerHTML = info + preview + links;
+    $('#diskModal').hidden = false;
+    if (item.kind === 'doc' || item.kind === 'code') {
+      if (item.size > 300 * 1024) {
+        body.querySelector('.disk-empty-hint').textContent = '文件较大（' + formatSize(item.size) + '），请下载查看。';
+        return;
+      }
+      gh(contentsUrl(item.path) + '?ref=' + encodeURIComponent(state.cfg.branch))
+        .then(function (res) {
+          if (Array.isArray(res) || !res.content) throw new Error('无法读取');
+          var text = base64ToUtf8(res.content);
+          var hint = body.querySelector('.disk-empty-hint');
+          if (hint) {
+            var pre = document.createElement('pre');
+            pre.textContent = text.slice(0, 20000);
+            hint.parentNode.replaceChild(pre, hint);
+          }
+        })
+        .catch(function () {
+          var hint = body.querySelector('.disk-empty-hint');
+          if (hint) hint.textContent = '文本预览失败，请下载查看。';
+        });
+    }
+  }
+  function closeDiskModal() {
+    $('#diskModal').hidden = true;
+    state.disk.modal = null;
+  }
+
+  function diskRename(item) {
+    var raw = window.prompt('新名称', item.name);
+    if (!raw || raw === item.name) return;
+    var name = safeDiskName(raw);
+    var to = diskJoin(diskParent(item.path), name);
+    if (state.disk.items.some(function (x) { return x !== item && x.name === name; })) {
+      toast('这里已经有同名文件', 'bad');
+      return;
+    }
+    diskStatus('正在重命名…');
+    gh(contentsUrl(item.path) + '?ref=' + encodeURIComponent(state.cfg.branch))
+      .then(function (data) {
+        if (Array.isArray(data) || !data.content) throw new Error('无法读取原文件');
+        return putFile(to, data.content, 'admin: netdisk rename ' + item.path + ' -> ' + to)
+          .then(function () { return data.sha; });
+      })
+      .then(function (sha) { return deleteRemoteFile(item.path, sha); })
+      .then(function () {
+        var info = state.disk.index.files[item.path];
+        delete state.disk.index.files[item.path];
+        if (info) state.disk.index.files[to] = info;
+        info && (info.name = name);
+        return saveDiskIndex(state.disk.index);
+      })
+      .then(function () {
+        diskStatus('');
+        closeDiskModal();
+        toast('已重命名为：' + name, 'ok');
+        return loadDisk();
+      })
+      .catch(function (err) { diskStatus(''); toast('重命名失败：' + err.message, 'bad'); });
+  }
+
+  function diskMove(item) {
+    var folders = [DISK_ROOT].concat(Object.keys(state.disk.index.folders));
+    var hint = '移动到哪个文件夹？\n可用文件夹：\n' + folders.join('\n') + '\n\n输入文件夹路径（根目录填 /）';
+    var raw = window.prompt(hint, diskParent(item.path));
+    if (!raw) return;
+    var target = String(raw).trim() === '/' ? DISK_ROOT : String(raw).replace(/\/+$/, '');
+    if (target !== DISK_ROOT && !state.disk.index.folders[target]) {
+      toast('找不到这个文件夹：' + target, 'bad');
+      return;
+    }
+    var to = diskJoin(target, item.realName || diskBase(item.path));
+    if (to === item.path) { toast('已经在当前位置了', 'bad'); return; }
+    diskStatus('正在移动…');
+    gh(contentsUrl(item.path) + '?ref=' + encodeURIComponent(state.cfg.branch))
+      .then(function (data) {
+        if (Array.isArray(data) || !data.content) throw new Error('无法读取原文件');
+        return putFile(to, data.content, 'admin: netdisk move ' + item.path + ' -> ' + to)
+          .then(function () { return data.sha; });
+      })
+      .then(function (sha) { return deleteRemoteFile(item.path, sha); })
+      .then(function () {
+        var idx = state.disk.index;
+        var info = idx.files[item.path];
+        delete idx.files[item.path];
+        if (info) idx.files[to] = info;
+        return saveDiskIndex(idx);
+      })
+      .then(function () {
+        diskStatus('');
+        closeDiskModal();
+        toast('已移动到：' + target, 'ok');
+        return loadDisk().then(function () { updateDiskUsage(); });
+      })
+      .catch(function (err) { diskStatus(''); toast('移动失败：' + err.message, 'bad'); });
   }
 
   function fetchSettings(notify) {
@@ -1555,6 +2136,118 @@
         $('#' + id).addEventListener('input', function () { state.dirty = true; });
         $('#' + id).addEventListener('change', function () { state.dirty = true; });
       });
+
+    /* ---- 网盘 ---- */
+    $$('.admin-view-tab').forEach(function (tab) {
+      tab.addEventListener('click', function () { switchView(tab.getAttribute('data-view')); });
+    });
+    $('#diskUploadBtn').addEventListener('click', function () {
+      var input = $('#diskFileInput');
+      input.value = '';
+      input.onchange = function () { diskUploadFiles(input.files); };
+      input.click();
+    });
+    $('#diskNewFolderBtn').addEventListener('click', diskNewFolder);
+    $('#diskRefreshBtn').addEventListener('click', function () {
+      diskUsageCache.at = 0;
+      loadDisk();
+    });
+    $('#diskSearch').addEventListener('input', function () {
+      state.disk.query = this.value;
+      renderDisk();
+    });
+    $('#diskSort').addEventListener('change', function () {
+      state.disk.sort = this.value;
+      renderDisk();
+    });
+    $('#diskKinds').addEventListener('click', function (e) {
+      var b = e.target.closest('[data-kind]');
+      if (!b) return;
+      state.disk.kind = b.getAttribute('data-kind');
+      $$('#diskKinds .disk-kind').forEach(function (x) { x.classList.toggle('active', x === b); });
+      renderDisk();
+    });
+    $('#diskCrumb').addEventListener('click', function (e) {
+      var a = e.target.closest('[data-path]');
+      if (!a) return;
+      e.preventDefault();
+      state.disk.cwd = a.getAttribute('data-path');
+      state.disk.query = '';
+      $('#diskSearch').value = '';
+      loadDisk();
+    });
+    function diskEntryFromEvent(e) {
+      var card = e.target.closest('.disk-item');
+      if (!card) return null;
+      return state.disk.items[parseInt(card.getAttribute('data-index'), 10)] || null;
+    }
+    $('#diskList').addEventListener('click', function (e) {
+      var quick = e.target.closest('[data-quick]');
+      var entry = diskEntryFromEvent(e);
+      if (!entry) return;
+      if (quick) {
+        e.stopPropagation();
+        if (quick.getAttribute('data-quick') === 'download') diskDownload(entry);
+        else diskCopyLink(entry, 'raw');
+        return;
+      }
+      if (entry.type === 'dir') {
+        state.disk.cwd = entry.path;
+        state.disk.query = '';
+        $('#diskSearch').value = '';
+        loadDisk();
+      } else openDiskModal(entry);
+    });
+    $('#diskList').addEventListener('keydown', function (e) {
+      if (e.key !== 'Enter' && e.key !== ' ') return;
+      var entry = diskEntryFromEvent(e);
+      if (!entry) return;
+      e.preventDefault();
+      if (entry.type === 'dir') {
+        state.disk.cwd = entry.path;
+        loadDisk();
+      } else openDiskModal(entry);
+    });
+    var drop = $('#diskDrop');
+    ['dragenter', 'dragover'].forEach(function (type) {
+      drop.addEventListener(type, function (e) {
+        e.preventDefault();
+        e.stopPropagation();
+        drop.classList.add('dragging');
+      });
+    });
+    ['dragleave', 'drop'].forEach(function (type) {
+      drop.addEventListener(type, function (e) {
+        e.preventDefault();
+        e.stopPropagation();
+        drop.classList.remove('dragging');
+      });
+    });
+    drop.addEventListener('drop', function (e) {
+      if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) {
+        diskUploadFiles(e.dataTransfer.files);
+      }
+    });
+    $('#diskModalClose').addEventListener('click', closeDiskModal);
+    $('#diskModal').addEventListener('click', function (e) {
+      if (e.target.closest('[data-close]')) closeDiskModal();
+    });
+    document.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape' && !$('#diskModal').hidden) closeDiskModal();
+    });
+    $('#diskModalBody').addEventListener('click', function (e) {
+      var input = e.target.closest('[data-link]');
+      if (input) { input.select(); return; }
+      var b = e.target.closest('[data-modal-act]');
+      var item = state.disk.modal;
+      if (!b || !item) return;
+      var act = b.getAttribute('data-modal-act');
+      if (act === 'download') diskDownload(item);
+      if (act === 'copy-raw') diskCopyLink(item, 'raw');
+      if (act === 'rename') diskRename(item);
+      if (act === 'move') diskMove(item);
+      if (act === 'delete') diskDelete(item);
+    });
   }
 
   /* ---------------- 启动 ---------------- */

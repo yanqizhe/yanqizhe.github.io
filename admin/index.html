@@ -180,7 +180,13 @@
         </section>
       </aside>
 
-      <section class="admin-main" aria-label="文章管理">
+      <section class="admin-main" aria-label="后台主内容">
+        <div class="admin-view-tabs" role="tablist" aria-label="后台模块">
+          <button class="admin-view-tab active" type="button" data-view="posts" role="tab" aria-selected="true">文章管理</button>
+          <button class="admin-view-tab" type="button" data-view="disk" role="tab" aria-selected="false">我的网盘 <span class="tab-tag">GitHub 存储</span></button>
+        </div>
+
+        <div id="viewPosts" class="admin-view" role="tabpanel">
         <div class="admin-toolbar">
           <div>
             <h2>文章列表</h2>
@@ -278,8 +284,82 @@
             </div>
           </div>
         </section>
+        </div>
+
+        <div id="viewDisk" class="admin-view" role="tabpanel" hidden>
+          <div class="disk-toolbar">
+            <div class="disk-heading">
+              <h2>我的网盘</h2>
+              <nav id="diskCrumb" class="disk-breadcrumb" aria-label="当前位置">根目录</nav>
+            </div>
+            <div class="disk-actions">
+              <input id="diskSearch" class="input search-input" type="search" placeholder="搜索当前目录">
+              <button id="diskRefreshBtn" class="btn btn-ghost" type="button">刷新</button>
+              <button id="diskNewFolderBtn" class="btn btn-ghost" type="button">新建文件夹</button>
+              <button id="diskUploadBtn" class="btn btn-primary" type="button">上传文件</button>
+              <input id="diskFileInput" type="file" multiple hidden>
+            </div>
+          </div>
+
+          <div class="disk-layout">
+            <aside class="disk-side">
+              <section class="admin-card">
+                <h3>文件类型</h3>
+                <div id="diskKinds" class="disk-kinds">
+                  <button class="disk-kind active" type="button" data-kind="all">全部</button>
+                  <button class="disk-kind" type="button" data-kind="image">图片</button>
+                  <button class="disk-kind" type="button" data-kind="video">视频</button>
+                  <button class="disk-kind" type="button" data-kind="doc">文档</button>
+                  <button class="disk-kind" type="button" data-kind="archive">压缩包</button>
+                  <button class="disk-kind" type="button" data-kind="other">其他</button>
+                </div>
+                <label class="field-label" style="margin-top:12px">排序
+                  <select id="diskSort" class="input">
+                    <option value="name">名称 A → Z</option>
+                    <option value="time">最近上传</option>
+                    <option value="size">从大到小</option>
+                  </select>
+                </label>
+              </section>
+              <section class="admin-card">
+                <h3>存储用量</h3>
+                <div id="diskUsage" class="disk-usage">连接后统计</div>
+                <div class="disk-bar"><i id="diskBarFill"></i></div>
+                <p class="muted tiny">文件存在你的 GitHub 仓库里。仓库是公开的，拿到直链的人都能下载，别放隐私内容。</p>
+              </section>
+              <section class="admin-card">
+                <h3>使用提示</h3>
+                <ul class="disk-tips">
+                  <li>可一次选多个文件上传，也可直接拖到右侧区域。</li>
+                  <li>单个文件上限 50 MB（GitHub 接口限制）。</li>
+                  <li>点文件可在线预览图片 / 视频 / 文本；「链接」可复制直链分享。</li>
+                  <li>文件夹、重命名、移动都是仓库路径操作，删除后不可恢复。</li>
+                </ul>
+              </section>
+            </aside>
+
+            <div class="disk-content">
+              <div id="diskDrop" class="disk-drop">
+                <div id="diskList" class="disk-list" aria-live="polite">
+                  <div class="empty-state">连接 GitHub 后即可管理文件。</div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
       </section>
     </main>
+  </div>
+
+  <div id="diskModal" class="disk-modal" hidden>
+    <div class="disk-modal-backdrop" data-close="1"></div>
+    <div class="disk-modal-box" role="dialog" aria-modal="true" aria-labelledby="diskModalTitle">
+      <div class="disk-modal-head">
+        <h3 id="diskModalTitle">预览</h3>
+        <button id="diskModalClose" class="btn btn-mini" type="button">关闭</button>
+      </div>
+      <div id="diskModalBody" class="disk-modal-body"></div>
+    </div>
   </div>
 
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
